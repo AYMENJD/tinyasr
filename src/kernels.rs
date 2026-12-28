@@ -1673,7 +1673,7 @@ impl Quant {
         assert!(m % per == 0 && a.len() >= m / per * self.k);
         let a = &a[..m / per * self.k];
         let path = path();
-        assert!(!wide || !matches!(path, Path::F32 | Path::X86), "16-bit activations: integer kernels only");
+        assert!(!wide || path != Path::F32, "16-bit activations: integer kernels only");
         if !matches!(path, Path::F32 | Path::X86) && self.lay == Lay::Dot4 {
             return self.gemm4(a, m, bias, wide);
         }
@@ -1689,7 +1689,7 @@ impl Quant {
         }
         #[cfg(target_arch = "x86_64")]
         if path == Path::X86 {
-            self.gemm_x86(a, m, bias, &mut out);
+            self.gemm_x86(a, m, bias, &mut out, wide);
             return out;
         }
         // the pair layout's own kernels (its layout follows the path; the others meet it only in tests)
@@ -1791,8 +1791,9 @@ impl Quant {
 
     /// The integer product on x86-64 (`IntX86`): blocks of rows (each quantizes its own), or for few rows groups of
     /// output panels, one task each. The results of `tile_scalar` (exact integer sums, then the same float steps).
+    /// `wide`: the m rows are the m / 2 rows of `a` at 16-bit precision (`gemm_wide`).
     #[cfg(target_arch = "x86_64")]
-    fn gemm_x86(&self, a: &[f32], m: usize, bias: Option<&[f32]>, out: &mut [f32]) {
+    fn gemm_x86(&self, a: &[f32], m: usize, bias: Option<&[f32]>, out: &mut [f32], wide: bool) {
         let (n, k, g) = (self.n, self.k, self.group);
         let np = n.div_ceil(8);
         let mut init = vec![0f32; np * 8];
@@ -1805,7 +1806,7 @@ impl Quant {
         let mb = crate::par::block_rows(m, MBX);
         let threads = crate::par::threads();
         if threads > 1 && m.div_ceil(mb) < 2 * threads && np >= 2 * threads && work >= crate::par::MIN_WORK {
-            let act = ActX::new(a, m, k, g);
+            let act = if wide { ActX::wide(a, m / 2, k, g) } else { ActX::new(a, m, k, g) };
             let pg = np.div_ceil(4 * threads);
             assert!(out.len() >= m * n);
             // every task writes its own columns of out
@@ -1825,8 +1826,10 @@ impl Quant {
         }
         crate::par::chunks_mut(out, mb * n, work, |blk, out| {
             let (r0, rows) = (blk * mb, out.len() / n);
-            let act = ActX::new(&a[r0 * k..(r0 + rows) * k], rows, k, g);
+            // blocks of an even number of rows (`block_rows`): a wide row's two halves stay together
+            let act = if wide { ActX::wide(&a[r0 / 2 * k..(r0 + rows) / 2 * k], rows / 2, k, g) } else { ActX::new(&a[r0 * k..(r0 + rows) * k], rows, k, g) };
             x86::int(kern, self, &act, &init, 0, np, n, out, n);
+            act.give();
         });
     }
 
@@ -3978,12 +3981,12 @@ pub struct QuantF {
 }
 
 impl QuantF {
-    /// On aarch64 with an integer kernel (`path`), the product runs on it with the activations at 16-bit precision
+    /// On aarch64 and x86-64 (SSSE3 on) with an integer kernel (`path`), the product runs on it with the activations at 16-bit precision
     /// (`Quant::gemm_wide`: within ~1e-4 of the f32 product relative to the row's largest term, 3-7x faster) and the
     /// weights are stored for it alone.
     pub fn new(n: usize, k: usize, code: impl Fn(usize, usize) -> i8, scale: impl Fn(usize) -> f32) -> QuantF {
-        let int = (cfg!(target_arch = "aarch64") || cfg!(all(target_arch = "arm", any(target_os = "android", target_os = "linux"))))
-            && matches!(path(), Path::Neon | Path::Dot | Path::Mmla)
+        let int = (path() == Path::X86 || cfg!(target_arch = "aarch64") || cfg!(all(target_arch = "arm", any(target_os = "android", target_os = "linux"))))
+            && matches!(path(), Path::Neon | Path::Dot | Path::Mmla | Path::X86)
             && k % 16 == 0;
         QuantF::new_as(n, k, int, code, scale)
     }
@@ -4224,10 +4227,20 @@ impl Panels for QuantF {
 /// falling back to f32 `Packed` GEMM elsewhere.
 pub fn gemm_attn_qk(q: &[f32], rows: usize, k: &[f32], tk: usize, dh: usize, k_stride: usize, col0: usize) -> Vec<f32> {
     let p = path();
-    let use_int8 = matches!(p, Path::Dot | Path::Mmla)
+    let use_int8 = matches!(p, Path::Dot | Path::Mmla | Path::X86)
         || (cfg!(all(target_arch = "wasm32", target_feature = "simd128", not(target_feature = "relaxed-simd"))) && p == Path::Wasm);
     if use_int8 && dh >= 16 && dh % 16 == 0 && rows >= 128 && tk >= 128 {
         let group = if dh % 64 == 0 { 64 } else if dh % 32 == 0 { 32 } else { 16 };
+        #[cfg(target_arch = "x86_64")]
+        if p == Path::X86 {
+            let kk = crate::pool::gather(k, tk, dh, k_stride, col0);
+            let act = ActX::new(&kk, tk, dh, group);
+            crate::pool::give(kk);
+            let qk = act.weights();
+            let out = qk.gemm(q, rows, None);
+            crate::pool::give(qk.s);
+            return out;
+        }
         let ng = dh / group;
         let lay = if p == Path::Dot { Lay::Dot4 } else { Lay::Pair };
         let wd = lay.width();
@@ -4463,7 +4476,7 @@ struct ActX {
 impl ActX {
     fn new(a: &[f32], m: usize, k: usize, g: usize) -> ActX {
         let ng = k / g;
-        let (mut q, mut s, mut sum) = (vec![0i8; m * k], vec![0f32; m * ng], vec![0i32; m * ng]);
+        let (mut q, mut s, mut sum) = (crate::pool::any_i8(m * k), vec![0f32; m * ng], vec![0i32; m * ng]);
         if g % 16 == 0 && x86() >= X86::Avx {
             assert!(a.len() >= m * k);
             #[allow(unsafe_code)]
@@ -4484,13 +4497,7 @@ impl ActX {
                     // for |v| < 2^22; finite activations give |v| <= 127.5)
                     let mut sm = 0i32;
                     for (o, v) in qr.iter_mut().zip(x) {
-                        let r = v * inv;
-                        let y = r + 0.5f32.copysign(r);
-                        // y truncated: rounded to nearest by adding and taking away 1.5 * 2^23, then one step back
-                        // toward zero if that went past y
-                        let n = (y + 12_582_912.0) - 12_582_912.0;
-                        let t = if y >= 0.0 { if n > y { n - 1.0 } else { n } } else if n < y { n + 1.0 } else { n };
-                        let i = (t + 12_582_912.0).to_bits() as i32 - 0x4b40_0000;
+                        let i = small_int(round_away(v * inv));
                         *o = i as i8;
                         sm += i;
                     }
@@ -4502,9 +4509,84 @@ impl ActX {
         ActX { q, s, sum, k, ng }
     }
 
+    /// The m rows of `a` at 16-bit precision, two rows of codes each: row 2r holds the high digits, 2r + 1 the low ones
+    /// (`quant16`), with scales 255 s and s (as `pack_act16`).
+    fn wide(a: &[f32], m: usize, k: usize, g: usize) -> ActX {
+        let ng = k / g;
+        assert!(a.len() >= m * k && g % 8 == 0);
+        let (mut q, mut s, mut sum) = (crate::pool::any_i8(2 * m * k), vec![0f32; 2 * m * ng], vec![0i32; 2 * m * ng]);
+        vector(#[inline(always)] || {
+            for (r, rows) in q.chunks_exact_mut(2 * k).enumerate() {
+                let (hi, lo) = rows.split_at_mut(k);
+                for c in 0..ng {
+                    let x = &a[r * k + c * g..r * k + (c + 1) * g];
+                    let max = absmax(x);
+                    let inv = if max > 0.0 { W16 / max } else { 0.0 };
+                    let (mut sh, mut sl) = (0i32, 0i32);
+                    for ((x, h), l) in x.iter().zip(&mut hi[c * g..(c + 1) * g]).zip(&mut lo[c * g..(c + 1) * g]) {
+                        let v = x * inv;
+                        let hv = round_away(v * (1.0 / 255.0));
+                        let lv = round_away(v - 255.0 * hv).clamp(-127.0, 127.0);
+                        let (hi, li) = (small_int(hv), small_int(lv));
+                        (*h, *l) = (hi as i8, li as i8);
+                        sh += hi;
+                        sl += li;
+                    }
+                    (s[2 * r * ng + c], s[(2 * r + 1) * ng + c]) = (255.0 * max / W16, max / W16);
+                    (sum[2 * r * ng + c], sum[(2 * r + 1) * ng + c]) = (sh, sl);
+                }
+            }
+        });
+        ActX { q, s, sum, k, ng }
+    }
+
     fn rows(&self) -> usize {
         self.q.len() / self.k
     }
+
+    /// The rows of codes as int8 weights (one output each) for the x86-64 kernels: products of two activations.
+    fn weights(self) -> Quant {
+        let (n, k, ng) = (self.rows(), self.k, self.ng);
+        let mut w = vec![0u8; n.div_ceil(8) * k * 8];
+        let mut s = crate::pool::zeros(n.div_ceil(8) * ng * 8);
+        for (j, row) in self.q.chunks_exact(k).enumerate() {
+            let o = j % 8;
+            let panel = &mut w[j / 8 * k * 8..(j / 8 + 1) * k * 8];
+            for (d, x) in panel.chunks_exact_mut(64).zip(row.chunks_exact(8)) {
+                for (d, x) in d[o * 8..o * 8 + 8].iter_mut().zip(x) {
+                    *d = *x as u8;
+                }
+            }
+            for c in 0..ng {
+                s[(j / 8 * ng + c) * 8 + o] = self.s[j * ng + c];
+            }
+        }
+        self.give();
+        Quant { n, k, group: k / ng, int4: false, lay: Lay::Pair, w, s }
+    }
+
+    /// The codes' buffer goes back to the pool.
+    fn give(self) {
+        crate::pool::give_i8(self.q);
+    }
+}
+
+/// v rounded to an integer, half away from zero (|v| < 2^22): `f32::round` as operations that vectorize on SSE2.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn round_away(v: f32) -> f32 {
+    let y = v + 0.5f32.copysign(v);
+    // y truncated: rounded to nearest by adding and taking away 1.5 * 2^23, then one step back toward zero if that
+    // went past y
+    let n = (y + 12_582_912.0) - 12_582_912.0;
+    if y >= 0.0 { if n > y { n - 1.0 } else { n } } else if n < y { n + 1.0 } else { n }
+}
+
+/// An integral v (|v| < 2^22) as i32 through its bits (a saturating cast does not vectorize).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn small_int(v: f32) -> i32 {
+    (v + 12_582_912.0).to_bits() as i32 - 0x4b40_0000
 }
 
 /// The x86-64 integer kernel of this CPU (`Path::X86`).
@@ -5793,10 +5875,10 @@ mod tests {
     }
 
     /// 16-bit activations on the integer kernels against the f32 product of the same int8 weights.
-    #[cfg(any(target_arch = "aarch64", all(target_arch = "arm", any(target_os = "android", target_os = "linux"))))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64", all(target_arch = "arm", any(target_os = "android", target_os = "linux"))))]
     #[test]
     fn quantf_wide_matches_f32() {
-        if path() == Path::F32 {
+        if matches!(path(), Path::F32 | Path::Scalar) {
             return;
         }
         let mut seed = 3;
@@ -5812,6 +5894,53 @@ mod tests {
                 // per activation: half a code of 3 / 32512; times |w| <= 127 sc, sqrt(k) of them (random signs), x8 margin
                 let tol = 8.0 * 0.5 * 3.0 / 32512.0 * 127.0 * sc[i % n] * (k as f32).sqrt() + 1e-4 * w.abs();
                 assert!((g - w).abs() < tol, "m{m} n{n} k{k}: {g} vs {w} (tol {tol})");
+            }
+        }
+    }
+
+    /// `ActX::wide` codes, scales and sums against the portable 16-bit packing, ties and zeros included.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_wide_codes() {
+        let mut seed = 21;
+        for &(m, k, g) in &[(1, 64, 64), (3, 96, 32), (5, 48, 16), (2, 512, 512)] {
+            let a: Vec<f32> = (0..m * k).map(|i| match i % 11 { 0 => 0.0, 1 => 0.5 * 255.0 / W16, 2 => -1.5 / W16, _ => rnd(&mut seed) }).collect();
+            let ax = ActX::wide(&a, m, k, g);
+            let ng = k / g;
+            for r in 0..m {
+                for c in 0..ng {
+                    let x = &a[r * k + c * g..r * k + (c + 1) * g];
+                    let max = x.iter().fold(0f32, |m, v| m.max(v.abs()));
+                    assert_eq!((ax.s[2 * r * ng + c], ax.s[(2 * r + 1) * ng + c]), (255.0 * max / W16, max / W16));
+                    let (mut sh, mut sl) = (0, 0);
+                    for (i, &x) in x.iter().enumerate() {
+                        let v = x * (W16 / max);
+                        let hi = (v * (1.0 / 255.0)).round();
+                        let lo = (v - 255.0 * hi).round().clamp(-127.0, 127.0);
+                        let (h, l) = (ax.q[2 * r * k + c * g + i], ax.q[(2 * r + 1) * k + c * g + i]);
+                        assert_eq!((h as f32, l as f32), (hi, lo), "{x}");
+                        sh += h as i32;
+                        sl += l as i32;
+                    }
+                    assert_eq!((ax.sum[2 * r * ng + c], ax.sum[(2 * r + 1) * ng + c]), (sh, sl));
+                }
+            }
+        }
+    }
+
+    /// The attention products on this CPU's kernels against plain sums.
+    #[test]
+    fn attention_products_match_f32() {
+        let mut seed = 17;
+        for &(t, tk, d, h) in &[(5, 7, 32, 4), (130, 130, 32, 4), (200, 333, 32, 8), (150, 257, 12, 4), (129, 640, 48, 2)] {
+            let q: Vec<f32> = (0..t * d).map(|_| rnd(&mut seed)).collect();
+            let k: Vec<f32> = (0..tk * d * h).map(|_| rnd(&mut seed)).collect();
+            let got = gemm_attn_qk(&q, t, &k, tk, d, d * h, d);
+            for i in 0..t {
+                for j in 0..tk {
+                    let w: f32 = (0..d).map(|c| q[i * d + c] * k[j * d * h + d + c]).sum();
+                    assert!((got[i * tk + j] - w).abs() < 0.02 * (d as f32).sqrt(), "qk t{t} tk{tk} d{d}: {} vs {w}", got[i * tk + j]);
+                }
             }
         }
     }
@@ -5872,7 +6001,7 @@ mod tests {
             let n = 4 * NR;
             let codes: Vec<i8> = (0..n * k).map(|_| (rnd(&mut seed) * 127.0) as i8).collect();
             let sc: Vec<f32> = (0..n).map(|_| 0.01 + rnd(&mut seed).abs()).collect();
-            let q = QuantF::new(n, k, |j, p| codes[j * k + p], |j| sc[j]);
+            let q = QuantF::new_as(n, k, false, |j, p| codes[j * k + p], |j| sc[j]);
             let a: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
             let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
             let mut want = vec![0f32; m * n];

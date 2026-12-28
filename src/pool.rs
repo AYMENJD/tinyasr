@@ -35,6 +35,16 @@ pub fn copy(x: &[f32]) -> Vec<f32> {
     x.to_vec()
 }
 
+/// Columns col0..col0 + cols of `rows` rows of x (`stride` apart), one after another.
+#[cfg(target_arch = "x86_64")]
+pub fn gather(x: &[f32], rows: usize, cols: usize, stride: usize, col0: usize) -> Vec<f32> {
+    let mut v = any(rows * cols);
+    for (r, d) in v.chunks_exact_mut(cols).enumerate() {
+        d.copy_from_slice(&x[r * stride + col0..r * stride + col0 + cols]);
+    }
+    v
+}
+
 /// A buffer of n `i8` zeros.
 pub fn zeros_i8(n: usize) -> Vec<i8> {
     if let Some(mut v) = imp::take_i8(n) {
