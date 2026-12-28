@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use crate::compat::F32Ext;
 use crate::fbank::{BINS, Fbank};
 use crate::pool::{copy, give, zeros};
-use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm_attn_qk, gemm_attn_wv, ln, sigmoid, tanh};
+use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm_attn_qk, gemm_attn_wv, sigmoid, softplus, tanh};
 
 // ---------------------------------------------------------------------------------------------- weights
 
@@ -462,12 +462,6 @@ impl<'a> Tensors<'a> {
 }
 
 // ---------------------------------------------------------------------------------------------- pieces
-
-/// log(1 + e^x), stable.
-#[inline(always)]
-fn softplus(x: f32) -> f32 {
-    x.max(0.0) + ln(1.0 + exp(-x.abs()))
-}
 
 fn swoosh_l(x: &mut [f32]) {
     swoosh(x, 4.0, 0.035);

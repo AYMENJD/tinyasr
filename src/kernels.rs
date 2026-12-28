@@ -546,6 +546,15 @@ pub fn ln(x: f32) -> f32 {
     e as f32 * core::f32::consts::LN_2 + s * p
 }
 
+/// ln(1 + e^x), stable: max(x, 0) + e q(e) with e = e^-|x| in 0..=1 and q the polynomial of the NEON and WASM swoosh
+/// (`swoosh_affine4`). No division, unlike `ln`. |error| < 5e-5, as with `ln`: nearly all of it is that of `exp`.
+#[inline(always)]
+pub fn softplus(x: f32) -> f32 {
+    let e = exp(-x.abs());
+    let q = 0.999_996_4 + e * (-0.499_874_06 + e * (0.331_798_26 + e * (-0.240_730_76 + e * (0.167_647_85 + e * (-0.095_322_49 + e * (0.036_084_52 + e * -0.006_452_612_6))))));
+    x.max(0.0) + e * q
+}
+
 /// Shared NEON core for `swoosh` (`a=1, b=1`) and `swash` (`a=0.25, b=4, shift=1, c=0.07831542`),
 /// processing 16 values (4 vectors in lockstep) at a time; trailing `< 16` values use scalar fallback.
 #[cfg(target_arch = "aarch64")]
@@ -5728,6 +5737,15 @@ mod tests {
                 let tol = 8.0 * 0.5 * 3.0 / 32512.0 * 127.0 * sc[i % n] * (k as f32).sqrt() + 1e-4 * w.abs();
                 assert!((g - w).abs() < tol, "m{m} n{n} k{k}: {g} vs {w} (tol {tol})");
             }
+        }
+    }
+
+    #[test]
+    fn softplus_matches_ln() {
+        for i in -30_000..=30_000 {
+            let x = i as f32 * 1e-3;
+            let want = (x as f64).exp().ln_1p() as f32;
+            assert!((softplus(x) - want).abs() < 5e-5, "{x}: {} vs {want}", softplus(x));
         }
     }
 
