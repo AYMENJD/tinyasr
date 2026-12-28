@@ -5122,10 +5122,19 @@ mod x86 {
             let aq = act.q.as_ptr().add(r0 * k);
             let (m0f, m88, m80) = (_mm256_set1_epi8(0x0f), _mm256_set1_epi8(0x88u8 as i8), _mm256_set1_epi8(0x80u8 as i8));
             let mut f = [_mm256_setzero_ps(); R];
+            let order = _mm256_setr_epi32(0, 1, 4, 5, 2, 3, 6, 7);
             let ones = _mm256_set1_epi16(1);
             let nb = g / ks;
             for c in 0..ng {
                 let mut acc = [[_mm256_setzero_si256(); 2]; R];
+                if VNNI {
+                    // the sums start at minus the unsigned weights' offset x sum of the codes (in the low lane of every
+                    // pair)
+                    for r in 0..R {
+                        let off = if INT4 { -8 } else { -128 } * *act.sum.as_ptr().add((r0 + r) * ng + c);
+                        acc[r] = [_mm256_set1_epi64x(off as u32 as i64); 2];
+                    }
+                }
                 if INT4 && !VNNI && nb <= 4 {
                     // the whole group in int16 sums: no int32 accumulator alive across blocks (16 ymm registers)
                     let mut s16 = [[_mm256_setzero_si256(); 2]; R];
@@ -5149,6 +5158,38 @@ mod x86 {
                     }
                 }
                 let mut b = if INT4 && !VNNI && nb <= 4 { (c + 1) * nb } else { c * nb };
+                if VNNI && R <= 2 {
+                    // one or two rows: the blocks alternate between two sets of sums, so the vpdpbusd are not one
+                    // chain (integer sums: exact in any order)
+                    let mut acc2 = [[_mm256_setzero_si256(); 2]; R];
+                    while b + 2 <= (c + 1) * nb {
+                        for (b, acc) in [(b, &mut acc), (b + 1, &mut acc2)] {
+                            let a8 = |r: usize, kk: usize| _mm256_set1_epi64x((aq.add(r * k + kk) as *const i64).read_unaligned());
+                            for h in 0..2 {
+                                let v = _mm256_loadu_si256(w.add(b * 64 + 32 * h) as *const _);
+                                if INT4 {
+                                    let v = _mm256_xor_si256(v, m88);
+                                    let (lo, hi) = (_mm256_and_si256(v, m0f), _mm256_and_si256(_mm256_srli_epi16::<4>(v), m0f));
+                                    for r in 0..R {
+                                        acc[r][h] = dp::<true>(acc[r][h], lo, a8(r, b * ks));
+                                        acc[r][h] = dp::<true>(acc[r][h], hi, a8(r, b * ks + 8));
+                                    }
+                                } else {
+                                    let u = _mm256_xor_si256(v, m80);
+                                    for r in 0..R {
+                                        acc[r][h] = dp::<true>(acc[r][h], u, a8(r, b * ks));
+                                    }
+                                }
+                            }
+                        }
+                        b += 2;
+                    }
+                    for r in 0..R {
+                        for h in 0..2 {
+                            acc[r][h] = _mm256_add_epi32(acc[r][h], acc2[r][h]);
+                        }
+                    }
+                }
                 while b < (c + 1) * nb {
                     // plain AVX2, int4: `vpmaddubsw` sums kept in int16 over up to 4 blocks (8 x 2 x 15 x 127 < 2^15)
                     let be = if INT4 && !VNNI { (b + 4).min((c + 1) * nb) } else { (c + 1) * nb };
@@ -5192,15 +5233,21 @@ mod x86 {
                     }
                     b = be;
                 }
-                let sw8 = _mm256_loadu_ps(sw.add(c * 8));
+                // lane pairs added in the order of `hadd`, [o0 o1 o4 o5 | o2 o3 o6 o7]: the scales go to that order, and
+                // the sums back at the end. int4: the x 16 on the scale (a power of two: the same bits)
+                let sw8 = _mm256_permutevar8x32_ps(_mm256_loadu_ps(sw.add(c * 8)), order);
                 for r in 0..R {
-                    // lane pairs added: [o0 o1 o4 o5 | o2 o3 o6 o7], then the 64-bit lanes in order
-                    let d = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_hadd_epi32(acc[r][0], acc[r][1]));
+                    let mut d = _mm256_hadd_epi32(acc[r][0], acc[r][1]);
                     let i = (r0 + r) * ng + c;
-                    // plain AVX2 int8 (`dp8`) works on the codes themselves: no offset
-                    let sum = if !INT4 && !VNNI { 0 } else { *act.sum.as_ptr().add(i) };
-                    f[r] = step::<INT4>(f[r], d, sum, *act.s.as_ptr().add(i), sw8);
+                    if INT4 && !VNNI {
+                        d = _mm256_sub_epi32(d, _mm256_set1_epi32(8 * *act.sum.as_ptr().add(i)));
+                    } // plain AVX2 int8 (`dp8`) works on the codes themselves: no offset
+                    let sa = _mm256_set1_ps(*act.s.as_ptr().add(i) * if INT4 { 16.0 } else { 1.0 });
+                    f[r] = _mm256_add_ps(f[r], _mm256_mul_ps(_mm256_cvtepi32_ps(d), _mm256_mul_ps(sa, sw8)));
                 }
+            }
+            for f in &mut f {
+                *f = _mm256_permutevar8x32_ps(*f, order);
             }
             // + bias, the first c columns of rows r0.. (o at row r0)
             if c == 8 {
