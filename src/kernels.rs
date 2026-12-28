@@ -4589,6 +4589,25 @@ fn small_int(v: f32) -> i32 {
     (v + 12_582_912.0).to_bits() as i32 - 0x4b40_0000
 }
 
+/// The kernels this CPU runs, for diagnostics ("avx-vnni", "neon-i8mm", ...).
+pub fn kernel_name() -> &'static str {
+    match path() {
+        #[cfg(target_arch = "x86_64")]
+        Path::X86 => match int_x86() {
+            IntX86::Ssse3 => "ssse3",
+            IntX86::Avx => "avx",
+            IntX86::Avx2 => "avx2",
+            IntX86::AvxVnni => "avx-vnni",
+            IntX86::Avx512Vnni => "avx512-vnni",
+        },
+        Path::Neon => "neon",
+        Path::Dot => "neon-dotprod",
+        Path::Mmla => "neon-i8mm",
+        Path::Wasm => "wasm-simd128",
+        _ => "portable",
+    }
+}
+
 /// The x86-64 integer kernel of this CPU (`Path::X86`).
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

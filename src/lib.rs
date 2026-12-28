@@ -78,6 +78,12 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Beam width of the full-context pass unless the host sets one ([`Options::beam`], [`Transcription::new`]); 1 is greedy.
 pub const DEFAULT_BEAM: usize = 4;
 
+/// The kernels picked for this CPU at run time, for diagnostics: "ssse3", "avx", "avx2", "avx-vnni", "avx512-vnni",
+/// "neon", "neon-dotprod", "neon-i8mm", "wasm-simd128" or "portable" (plain Rust).
+pub fn kernels() -> &'static str {
+    kernels::kernel_name()
+}
+
 /// Version of the library (its API and the model files it reads: 10 recognizes in exactly one language,
 /// given to [`Session::new`] / [`Transcription::new`]; 9 added Zapformer `arch=1` + 2-layer causal gated
 /// Conv1d `dec_conv2_k` decoder support on top of v8's optional `tinypar` TPAR4 paragraph / line-break formatting,
