@@ -2158,6 +2158,10 @@ impl Model {
                 let logit = &lg[hi * vn..(hi + 1) * vn];
                 let m = logit.iter().cloned().fold(f32::MIN, f32::max);
                 let lse = crate::kernels::log_sum_exp(logit, m);
+                // no context graph: a hypothesis whose best token does not get in has none that does
+                if ctx.is_none() && cand.len() >= beam && !(hy.logp + m - lse).total_cmp(&cand.last().unwrap().0).is_gt() {
+                    continue;
+                }
                 for (k, &v) in logit.iter().enumerate() {
                     let mut score = hy.logp + v - lse;
                     if let Some(cg) = ctx {
@@ -2177,9 +2181,15 @@ impl Model {
             }
             let n = cand.len();
             let mut next: Vec<Hyp> = Vec::with_capacity(n);
-            for &(score, hi, k, lp) in &cand {
+            for (c, &(score, hi, k, lp)) in cand.iter().enumerate() {
                 let id = ids[k];
-                let mut hy = hyps[hi].clone();
+                // the last candidate of a hypothesis takes it over (most frames: one blank each), the others copy it
+                let mut hy = if cand[c + 1..].iter().any(|c| c.1 == hi) {
+                    hyps[hi].clone()
+                } else {
+                    let h = &mut hyps[hi];
+                    Hyp { toks: core::mem::take(&mut h.toks), dec: core::mem::take(&mut h.dec), ..*h }
+                };
                 hy.logp = score;
                 if id != 0 {
                     if let Some(cg) = ctx {
@@ -2497,7 +2507,7 @@ impl Model {
 }
 
 /// Decoder context (last `context` tokens) and its projected output.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Decoding {
     ctx: Vec<u32>,
     out: Vec<f32>,
