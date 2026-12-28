@@ -1336,9 +1336,14 @@ pub fn map(x: &mut [f32], f: impl Fn(f32) -> f32) {
 /// log(sum(e^v)) of v with its maximum m (the exponentials vectorized, summed in order).
 #[inline(always)]
 pub fn log_sum_exp(v: &[f32], m: f32) -> f32 {
-    let mut e = vec![0f32; v.len()];
-    vector(#[inline(always)] || e.iter_mut().zip(v).for_each(|(e, x)| *e = exp(x - m)));
-    m + e.iter().sum::<f32>().ln()
+    // on the stack, a block at a time: this runs once per hypothesis and frame
+    let (mut e, mut sum) = ([0f32; 256], 0f32);
+    for v in v.chunks(256) {
+        let e = &mut e[..v.len()];
+        vector(#[inline(always)] || e.iter_mut().zip(v).for_each(|(e, x)| *e = exp(x - m)));
+        sum = e.iter().fold(sum, |s, x| s + x);
+    }
+    m + sum.ln()
 }
 
 #[inline(always)]

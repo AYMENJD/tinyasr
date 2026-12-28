@@ -593,7 +593,7 @@ impl AttnWeights {
         let y = self.in_proj.apply(x, t);
         let w = y.len() / t;
         let qdim = h * qd;
-        let mut k = zeros(t * qdim);
+        let mut k = crate::pool::any(t * qdim);
         for i in 0..t {
             k[i * qdim..(i + 1) * qdim].copy_from_slice(&y[i * w + qdim..i * w + 2 * qdim]);
         }
@@ -602,10 +602,10 @@ impl AttnWeights {
         // projected encodings of relative positions -(left + t - 1) ..= t - 1
         let np = left + 2 * t - 1;
         let p = self.pos.apply(pe, np);
-        let mut out = zeros(h * t * tk);
+        let mut out = crate::pool::any(h * t * tk); // every head's scores are copied in whole
         // heads: one task each
         crate::par::chunks_mut(&mut out, t * tk, h * t * tk * (qd + pd), |hh, out| {
-            let (mut qh, mut pt) = (zeros(t * qd), zeros(pd * np));
+            let (mut qh, mut pt) = (crate::pool::any(t * qd), crate::pool::any(pd * np));
             // content scores: Q_h (t x qd) K_h^T, as one product
             for i in 0..t {
                 qh[i * qd..(i + 1) * qd].copy_from_slice(&y[i * w + hh * qd..i * w + (hh + 1) * qd]);
@@ -2414,6 +2414,9 @@ impl Model {
         if t < 16 {
             return None;
         }
+        #[cfg(feature = "std")]
+        let feats = Fbank::shared().frames(audio, 0, t);
+        #[cfg(not(feature = "std"))]
         let feats = Fbank::new().frames(audio, 0, t);
         Some(self.encode_full(&feats, t, lang))
     }

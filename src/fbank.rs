@@ -62,6 +62,13 @@ impl Fbank {
         Fbank { window, mel, tw }
     }
 
+    /// The one filterbank of the process (its tables are constants: ~20 KiB, computed on first use).
+    #[cfg(feature = "std")]
+    pub fn shared() -> &'static Fbank {
+        static F: std::sync::OnceLock<Fbank> = std::sync::OnceLock::new();
+        F.get_or_init(Fbank::new)
+    }
+
     /// Number of frames for `n` samples once the input is complete.
     pub fn num_frames(n: usize) -> usize {
         (n + SHIFT / 2) / SHIFT
