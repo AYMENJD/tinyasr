@@ -599,10 +599,15 @@ impl Model {
     pub fn detect(&self, audio: &[f32], candidates: &[&str]) -> Option<(String, f32)> {
         let speech = self.speech(audio);
         let x = speech.as_deref().unwrap_or(audio);
-        if x.is_empty() {
+        self.detect_speech(x, candidates)
+    }
+
+    /// Select a language from mono 16 kHz audio that the caller already filtered for speech.
+    pub fn detect_speech(&self, speech: &[f32], candidates: &[&str]) -> Option<(String, f32)> {
+        if speech.is_empty() {
             return None;
         }
-        pick(&self.langs, &self.sisters, &self.predict_parallel(x, Mode::Fast), candidates)
+        pick(&self.langs, &self.sisters, &self.predict_parallel(speech, Mode::Fast), candidates)
     }
 
     /// Whisper log-mel: (frames x n_mels), frames = audio.len() / HOP.
