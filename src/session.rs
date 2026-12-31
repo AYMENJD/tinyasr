@@ -445,14 +445,7 @@ impl<'m> Session<'m> {
             return;
         }
         let at = |j: usize| ((ws[j].te + ws[j + 1].t) / 2.0 * SR as f64).round() as i64;
-        // a sentence end that the next sentence has already followed, once the re-decode heard SURE of audio after it
-        // and the one before wrote it there too (one over a short stretch can end a sentence at a pause that more
-        // audio shows to go on; the open text is on screen either way)
-        if let Some(j) = (0..ws.len().saturating_sub(1)).rev().find(|&j| is_end(&ws[j].w, &self.m.asr.langs[self.lang])) {
-            let heard = (self.full_at as f64 / SR as f64 - ws[j].te) >= SURE;
-            if !heard || !self.prev_ends.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w)) {
-                return;
-            }
+        if let Some(j) = sentence_cut(ws, &self.prev_ends, self.full_at as f64 / SR as f64, self.dec_len > CAP, &self.m.asr.langs[self.lang]) {
             let cut = at(j);
             self.freeze(j + 1, cut, SR);
             return;
@@ -657,6 +650,16 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
     (x, keep.into_iter().map(|k| a + k as i64).collect())
 }
 
+/// The sentence end to cut at. It must be sure: the next sentence has started, the re-decode heard SURE of audio after it
+/// (up to `heard`, s), and the re-decode before wrote it there too (`prev`). One over a short stretch can end a sentence
+/// at a pause that more audio shows to go on; the open text is on screen either way. Normally only the last end is tried,
+/// `past_cap` the earlier ones too: in a lively talk the last one changes with every re-decode, and nothing would be cut.
+fn sentence_cut(ws: &[W], prev: &[(f64, String)], heard: f64, past_cap: bool, lang: &crate::model::LangInfo) -> Option<usize> {
+    let sure = |&j: &usize| heard - ws[j].te >= SURE && prev.iter().any(|(te, w)| (te - ws[j].te).abs() < 0.12 && *w == norm(&ws[j].w));
+    let mut ends = (0..ws.len().saturating_sub(1)).rev().filter(|&j| is_end(&ws[j].w, lang));
+    if past_cap { ends.find(sure) } else { ends.next().filter(sure) }
+}
+
 /// Index j of the longest gap between word j and j + 1.
 pub(crate) fn longest_pause(ws: &[W]) -> Option<usize> {
     let mut best = None;
@@ -688,6 +691,21 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
 mod tests {
     use super::*;
     use crate::model::LangInfo;
+
+    /// An unsure last sentence end holds the cut back, but not past CAP: then the last sure one is taken.
+    #[test]
+    fn sentence_cut_past_cap() {
+        let en = LangInfo::new("en");
+        let ws: Vec<W> = [("One.", 2.0), ("two", 4.0), ("three.", 6.0), ("Four.", 21.0), ("five", 22.0)].map(|(w, te)| W { w: w.into(), t: te - 0.2, te, ..W::default() }).into();
+        let prev = |l: &[(f64, &str)]| l.iter().map(|&(te, w)| (te, norm(w))).collect::<Vec<_>>();
+        let cut = |p: &[(f64, &str)], heard, past_cap| sentence_cut(&ws, &prev(p), heard, past_cap, &en);
+        let all = [(2.0, "One."), (6.05, "three."), (21.0, "Four.")];
+        assert_eq!((cut(&all, 23.0, false), cut(&all, 23.0, true)), (Some(3), Some(3)));
+        assert_eq!((cut(&all, 22.0, false), cut(&all, 22.0, true)), (None, Some(2))); // the last one not heard out
+        assert_eq!((cut(&all[..2], 23.0, false), cut(&all[..2], 23.0, true)), (None, Some(2))); // or new
+        assert_eq!(cut(&[(6.5, "three."), (2.0, "On.")], 23.0, true), None); // moved, another word
+        assert_eq!(cut(&[], 23.0, true), None);
+    }
 
     /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
     /// Khmer is never closed.
