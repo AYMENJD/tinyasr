@@ -44,6 +44,13 @@ pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
 
+/// A re-decoded region that has passed the bound with no word written on it: the VAD hears speech the model writes
+/// nothing on (a language the model does not have, a noise it takes for speech), so no cut ever comes and the region
+/// would grow for the whole session.
+fn silent_past_bound(dec_len: i64, words: usize) -> bool {
+    dec_len > CAP && words == 0
+}
+
 pub struct Session<'m> {
     m: &'m Models,
     opt: Options,
@@ -440,6 +447,7 @@ impl<'m> Session<'m> {
 
     fn commit(&mut self, all: bool) {
         let ws = &self.open;
+        let words = ws.len();
         if all {
             self.freeze(ws.len(), self.pos, 0);
             return;
@@ -463,6 +471,14 @@ impl<'m> Session<'m> {
                 let cut = at(j);
                 self.freeze(j + 1, cut, CTX);
             }
+        }
+        // a region past the bound that the model wrote no words on is dropped, as end_sentence drops a noise the VAD
+        // took for speech: left open, every re-decode would cover all the audio since the session started
+        let silent = silent_past_bound(self.dec_len, words);
+        if silent {
+            self.open0 = self.pos - FR;
+            self.ctx_len = 0;
+            self.trim();
         }
     }
 
@@ -688,6 +704,17 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
 mod tests {
     use super::*;
     use crate::model::LangInfo;
+
+    /// The bound on a region the model writes nothing on: it fires only past CAP and only with no words at all, so a
+    /// region that has words keeps the pause cut above it.
+    #[test]
+    fn silent_region_bound() {
+        assert!(!silent_past_bound(0, 0));
+        assert!(!silent_past_bound(CAP, 0));
+        assert!(silent_past_bound(CAP + FR, 0));
+        assert!(!silent_past_bound(CAP + FR, 1));
+        assert!(!silent_past_bound(CAP + FR, 5));
+    }
 
     /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
     /// Khmer is never closed.
