@@ -603,15 +603,34 @@ impl<'m> Session<'m> {
         let refresh = if self.opt.low_cpu { REFRESH * 2 } else { REFRESH };
         // not on the first moments of a sound: the model guesses whole words from 40 ms of it
         let onset = voiced && self.vf.iter().rev().take(ONSET).any(|v| !v);
-        if self.full_dirty
-            && !onset
-            && (self.pos - self.full_at) as f64 >= self.gap
-            && (self.quiet >= PAUSE || self.pos - self.full_at >= refresh)
-        {
+        if should_redecode(
+            self.full_dirty,
+            onset,
+            self.pos - self.open0,
+            self.pos - self.full_at,
+            self.gap,
+            self.quiet,
+            refresh,
+        ) {
             self.redecode(false);
         }
         self.display();
     }
+}
+
+/// Whether `frame` should trigger a live re-decode. Once the open region reaches `CAP`, stop waiting for an
+/// unbounded adaptive `gap` after `CAP / 4` of new audio so a slow device keeps committing instead of growing memory.
+fn should_redecode(
+    full_dirty: bool,
+    onset: bool,
+    open_len: i64,
+    since_full: i64,
+    gap: f64,
+    quiet: i64,
+    refresh: i64,
+) -> bool {
+    let overdue = open_len >= CAP && since_full >= CAP / 4;
+    full_dirty && !onset && (overdue || since_full as f64 >= gap) && (quiet >= PAUSE || since_full >= refresh)
 }
 
 /// What a full pass sees of frames starting at frame `a`: silence before the first speech cut to 1 s, pauses over
@@ -723,5 +742,18 @@ mod tests {
         for w in ["ទៅ", "ទៅ។"] {
             assert!(!open_end(w, &km), "{w}");
         }
+    }
+
+    #[test]
+    fn overdue_redecode_does_not_wait_for_unbounded_gap() {
+        let huge_gap = (80 * SR) as f64;
+        // Below CAP, still honors adaptive gap.
+        assert!(!should_redecode(true, false, CAP - 1, CAP / 4, huge_gap, 0, REFRESH));
+        // At CAP, waits until CAP / 4 of new audio arrives since the last full pass.
+        assert!(!should_redecode(true, false, CAP, CAP / 4 - 1, huge_gap, 0, REFRESH));
+        assert!(should_redecode(true, false, CAP, CAP / 4, huge_gap, 0, REFRESH));
+        // Still respects dirty and onset guards.
+        assert!(!should_redecode(false, false, CAP, CAP / 4, huge_gap, 0, REFRESH));
+        assert!(!should_redecode(true, true, CAP, CAP / 4, huge_gap, 0, REFRESH));
     }
 }
