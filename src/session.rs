@@ -39,6 +39,8 @@ const ONSET: usize = 5;
 const HEARD: usize = 10;
 /// Audio a re-decode must have heard after a sentence end it writes before that sentence is frozen (s).
 const SURE: f64 = 1.5;
+/// Small timing skew allowed for the first word after a committed sentence.
+const CUT_SKEW: f64 = 0.25;
 /// Re-decoded length that forces a cut at the longest pause.
 pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
@@ -390,7 +392,14 @@ impl<'m> Session<'m> {
         let prev = core::mem::take(&mut self.open);
         // the left context's own words are dropped
         let o0 = self.open0 as f64 / SR as f64 - 0.02;
-        let mut open = since(all, o0);
+        let mut open = Vec::new();
+        for w in all {
+            if keep_open_word(&w, o0, &self.last_frozen) {
+                open.push(w);
+            } else {
+                open.extend(since(vec![w], o0));
+            }
+        }
         // a re-decode never takes away words that two in a row wrote: if it wrote fewer words than the last one, those
         // before its first word stay. A word only one of them wrote goes: over the first moments of a sound the model
         // often guesses words nobody said, and the next re-decode, hearing more, writes others. One that writes nothing at
@@ -721,6 +730,11 @@ pub(crate) fn close(w: &str, finished: bool, lang: &crate::model::LangInfo) -> S
     if finished { crate::compat::cat_char(base, end_mark(lang)) } else { crate::compat::cat2(base, "...") }
 }
 
+fn keep_open_word(w: &W, cut: f64, last_frozen: &[(f64, String)]) -> bool {
+    w.t >= cut
+        || (w.t >= cut - CUT_SKEW && !last_frozen.iter().any(|(_, f)| *f == norm(&w.w)))
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -782,5 +796,28 @@ mod tests {
         // Still respects dirty and onset guards.
         assert!(!should_redecode(false, false, CAP, CAP / 4, huge_gap, 0, REFRESH));
         assert!(!should_redecode(true, true, CAP, CAP / 4, huge_gap, 0, REFRESH));
+    }
+
+    fn sample_word(w: &str, t: f64) -> W {
+        W {
+            w: w.into(),
+            t,
+            te: t,
+            ..W::default()
+        }
+    }
+
+    #[test]
+    fn keeps_first_word_slightly_before_sentence_cut() {
+        let frozen = vec![(5.0, norm("sentence."))];
+        assert!(keep_open_word(&sample_word("Am", 5.08), 5.10, &frozen));
+        assert!(keep_open_word(&sample_word("next", 5.10), 5.10, &frozen));
+        assert!(!keep_open_word(&sample_word("old", 4.80), 5.10, &frozen));
+    }
+
+    #[test]
+    fn does_not_reintroduce_recent_frozen_word() {
+        let frozen = vec![(5.0, norm("Am"))];
+        assert!(!keep_open_word(&sample_word("Am", 5.08), 5.10, &frozen));
     }
 }
