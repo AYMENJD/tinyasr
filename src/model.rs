@@ -2502,7 +2502,7 @@ impl Model {
             let mut last = vec![0.0; HEAD_K * d];
             last[(HEAD_K - n) * d..].copy_from_slice(&enc[(te - n) * d..te * d]);
             let ids: Vec<u32> = toks.iter().map(|t| t.id).filter(|&i| i != 12).collect();
-            let mut ctx = vec![0u32; self.context];
+            let mut ctx = start_context(self.context);
             ctx.extend(&ids);
             let mut y = self.decoder_y(&ctx);
             if let Some(l) = &self.lstm {  // hybrid decoder: + the LSTM output after [blank] + the text (eou_head.py)

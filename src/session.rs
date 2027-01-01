@@ -45,6 +45,9 @@ const CUT_SKEW: f64 = 0.25;
 pub(crate) const CAP: i64 = 20 * SR;
 /// Silence after the audio of a full pass (the model writes the last word only once it has heard some).
 pub(crate) const TAIL: usize = 12800;
+/// Minimum leading silence frames (0.32 s) before the first speech of a full pass (unpadded starts and tight
+/// post-EOU cuts otherwise drop leading words or return empty).
+const LEAD_MIN: usize = 8;
 
 /// A re-decoded region that has passed the bound with no word written on it: the VAD hears speech the model writes
 /// nothing on (a language the model does not have, a noise it takes for speech), so no cut ever comes and the region
@@ -686,12 +689,21 @@ pub(crate) fn compress(fr: &[f32], v: &[bool], a: i64) -> (Vec<f32>, Vec<i64>) {
         }
         i = j;
     }
-    let mut x = Vec::with_capacity(keep.len() * FR as usize + TAIL);
+    // Guarantee at least LEAD_MIN frames of quiet before the first voiced frame; clamp padded frame indices to the
+    // first kept real frame so `map` never goes negative (which would wrap `as u32`) or before `open0`.
+    let pad = match first {
+        Some(f) => LEAD_MIN.saturating_sub(keep.iter().position(|&k| k >= f).unwrap_or(keep.len())),
+        None => 0,
+    };
+    let mut x = Vec::with_capacity((pad + keep.len()) * FR as usize + TAIL);
+    x.resize(pad * FR as usize, 0.0);
     for &k in &keep {
         x.extend_from_slice(&fr[k * FR as usize..(k + 1) * FR as usize]);
     }
     x.resize(x.len() + TAIL, 0.0);
-    (x, keep.into_iter().map(|k| a + k as i64).collect())
+    let first_frame = a + keep.first().copied().unwrap_or(0) as i64;
+    let map = core::iter::repeat(first_frame).take(pad).chain(keep.into_iter().map(|k| a + k as i64)).collect();
+    (x, map)
 }
 
 /// The sentence end to cut at. It must be sure: the next sentence has started, the re-decode heard SURE of audio after it
@@ -765,6 +777,31 @@ mod tests {
         assert!(silent_past_bound(CAP + FR, 0));
         assert!(!silent_past_bound(CAP + FR, 1));
         assert!(!silent_past_bound(CAP + FR, 5));
+    }
+
+    #[test]
+    fn compress_pads_short_lead_without_negative_frames() {
+        let fr = vec![0.0; 20 * FR as usize];
+        let mut v = vec![true; 20];
+        let (x, map) = compress(&fr, &v, 0);
+        assert_eq!(x.len(), (LEAD_MIN + 20) * FR as usize + TAIL);
+        assert_eq!(map.len(), LEAD_MIN + 20);
+        assert!(map[..LEAD_MIN].iter().all(|&f| f == 0));
+        assert_eq!(map[LEAD_MIN], 0);
+        assert_eq!(map[LEAD_MIN + 1], 1);
+        v[..2].fill(false);
+        let (x, map) = compress(&fr, &v, 174);
+        assert_eq!(x.len(), (6 + 20) * FR as usize + TAIL);
+        assert!(map[..6].iter().all(|&f| f == 174));
+        assert_eq!(map[6], 174);
+        assert_eq!(map[8], 176);
+        v[..10].fill(false);
+        let (x, map) = compress(&fr, &v, 100);
+        assert_eq!(x.len(), 20 * FR as usize + TAIL);
+        assert_eq!(map[0], 100);
+        let (x, map) = compress(&fr, &vec![false; 20], 0);
+        assert_eq!(x.len(), 20 * FR as usize + TAIL);
+        assert_eq!(map.len(), 20);
     }
 
     /// The end-of-turn rules' marks: no mark or a plain full stop is closed ("..." or the full stop); ? ! "..." stay;
